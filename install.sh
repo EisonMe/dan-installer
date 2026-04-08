@@ -11,6 +11,7 @@ CPA_BASE_URL=""
 CPA_TOKEN=""
 MAIL_API_URL=""
 MAIL_API_KEY=""
+DOMAINS_API_URL=""
 THREADS="68"
 WEB_TOKEN="linuxdo"
 CLIENT_API_TOKEN="linuxdo"
@@ -35,6 +36,7 @@ Options:
   --cpa-token TOKEN
   --mail-api-url URL
   --mail-api-key KEY
+  --domains-api-url URL   (optional, e.g. https://gpt-up.icoa.pp.ua/v0/management/domains)
   --threads N
   --web-token TOKEN
   --client-api-token TOKEN
@@ -58,6 +60,7 @@ while [[ $# -gt 0 ]]; do
     --cpa-token) CPA_TOKEN="${2:-}"; shift 2 ;;
     --mail-api-url) MAIL_API_URL="${2:-}"; shift 2 ;;
     --mail-api-key) MAIL_API_KEY="${2:-}"; shift 2 ;;
+    --domains-api-url) DOMAINS_API_URL="${2:-}"; shift 2 ;;
     --threads) THREADS="${2:-}"; shift 2 ;;
     --web-token) WEB_TOKEN="${2:-}"; shift 2 ;;
     --client-api-token) CLIENT_API_TOKEN="${2:-}"; shift 2 ;;
@@ -90,6 +93,30 @@ json_escape() {
   value=${value//$'\r'/\\r}
   value=${value//$'\t'/\\t}
   printf '%s' "$value"
+}
+
+trim() {
+  printf '%s' "${1-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+fetch_domains_json() {
+  local url raw compact domains
+  url="$1"
+  raw="$(curl -fsSL "$url")" || {
+    echo "Failed to fetch domains from ${url}" >&2
+    exit 1
+  }
+  compact="$(printf '%s' "$raw" | tr -d '\r\n')"
+  domains="$(printf '%s' "$compact" | sed -n 's/.*"domains"[[:space:]]*:[[:space:]]*\(\[[^]]*]\).*/\1/p')"
+  if [[ -z "$domains" ]]; then
+    echo "Domains API returned an invalid payload: $raw" >&2
+    exit 1
+  fi
+  if [[ "$domains" == "[]" ]]; then
+    echo "Domains API returned an empty domains list." >&2
+    exit 1
+  fi
+  printf '%s' "$domains"
 }
 
 detect_os() {
@@ -181,6 +208,15 @@ fi
 mv -f "$TMP_BINARY" "$INSTALL_DIR/$LOCAL_BINARY"
 chmod +x "$INSTALL_DIR/$LOCAL_BINARY"
 
+# 获取邮箱域名列表
+DOMAINS_JSON="[]"
+if [[ -n "${DOMAINS_API_URL:-}" ]]; then
+  echo "Fetching domains from ${DOMAINS_API_URL}..."
+  DOMAINS_JSON="$(fetch_domains_json "$DOMAINS_API_URL")"
+else
+  echo "No --domains-api-url specified, skipping domains fetch."
+fi
+
 cat > "$INSTALL_DIR/config.json" <<EOF
 {
   "ak_file": "ak.txt",
@@ -199,7 +235,8 @@ cat > "$INSTALL_DIR/config.json" <<EOF
 }
 EOF
 
-cat > "$INSTALL_DIR/config/web_config.json" <<EOF
+# 构建 web_config.json
+WEB_CONFIG_CONTENT=$(cat <<EOF
 {
   "target_min_tokens": 15000,
   "auto_fill_start_gap": 1,
@@ -217,8 +254,20 @@ cat > "$INSTALL_DIR/config/web_config.json" <<EOF
   "mail_api_url": "$(json_escape "$MAIL_API_URL")",
   "mail_api_key": "$(json_escape "$MAIL_API_KEY")",
   "port": ${PORT}
-}
 EOF
+)
+
+# 如果有邮箱域名，添加到配置
+if [[ "$DOMAINS_JSON" != "[]" ]]; then
+  WEB_CONFIG_CONTENT="${WEB_CONFIG_CONTENT},
+  \"enabled_email_domains\": ${DOMAINS_JSON},
+  \"mail_domain_options\": ${DOMAINS_JSON}"
+fi
+
+WEB_CONFIG_CONTENT="${WEB_CONFIG_CONTENT}
+}"
+
+echo "$WEB_CONFIG_CONTENT" > "$INSTALL_DIR/config/web_config.json"
 
 if [[ "$SYSTEMD" == "1" ]]; then
   if [[ "$(id -u)" -ne 0 ]]; then
